@@ -11,6 +11,10 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
+// Coordenadas del Aeropuerto Internacional Jorge Chavez (LIM)
+const LIM_LAT = -12.0219;
+const LIM_LON = -77.1143;
+
 function decodificarJwtExp(urlStr) {
   try {
     const u = new URL(urlStr);
@@ -46,6 +50,118 @@ function fechaHoyLima() {
   return lima.toISOString().slice(0, 10);
 }
 
+function horaLimaDesdeMs(ms) {
+  const lima = new Date(ms - 5 * 3600 * 1000);
+  const hh = String(lima.getUTCHours()).padStart(2, '0');
+  const mm = String(lima.getUTCMinutes()).padStart(2, '0');
+  return hh + ':' + mm;
+}
+
+function distanciaNm(lat1, lon1, lat2, lon2) {
+  const R = 3440.065; // Radio terrestre en millas nauticas
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLon = (lon2 - lon1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+    Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function limpiarClave(s) {
+  return String(s || '').replace(/[^A-Z0-9]/gi, '').toUpperCase();
+}
+
+async function consultarRadarAbiertoLima() {
+  const urls = [
+    'https://api.airplanes.live/v2/point/' + LIM_LAT + '/' + LIM_LON + '/250',
+    'https://api.adsb.lol/v2/lat/' + LIM_LAT + '/lon/' + LIM_LON + '/dist/250'
+  ];
+  for (let i = 0; i < urls.length; i++) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(function () { ctrl.abort(); }, 12000);
+      const res = await fetch(urls[i], {
+        signal: ctrl.signal,
+        headers: { 'User-Agent': 'SAASA-PBB-Sync/5.0' }
+      });
+      clearTimeout(t);
+      if (!res.ok) continue;
+      const data = await res.json();
+      const list = Array.isArray(data && data.ac) ? data.ac : [];
+      console.log('Radar ADS-B (' + (i === 0 ? 'airplanes.live' : 'adsb.lol') + '): ' + list.length + ' aeronaves en radio 250 NM de LIM.');
+      return list;
+    } catch (e) {
+      console.log('Aviso radar fuente ' + (i + 1) + ': ' + (e && e.message ? e.message : e));
+    }
+  }
+  return [];
+}
+
+function construirIndiceRadar(acList) {
+  const byReg = {};
+  const byNum = {};
+  for (let i = 0; i < acList.length; i++) {
+    const a = acList[i];
+    if (!a || typeof a.lat !== 'number' || typeof a.lon !== 'number') continue;
+    const reg = limpiarClave(a.r);
+    if (reg) byReg[reg] = a;
+    const fl = limpiarClave(a.flight);
+    if (fl) {
+      byNum[fl] = a;
+      // Extraer digitos de vuelo (ej. LPE2357 -> 2357) para cruzar con LA2357
+      const m = fl.match(/(\d{3,4})$/);
+      if (m && (fl.indexOf('LPE') === 0 || fl.indexOf('LAN') === 0 || fl.indexOf('TAM') === 0 || fl.indexOf('LNE') === 0 || fl.indexOf('LCO') === 0 || fl.indexOf('LA') === 0)) {
+        byNum['LA' + m[1]] = a;
+      }
+    }
+  }
+  return { byReg: byReg, byNum: byNum };
+}
+
+function calcularEtaRadarParaLlegada(reg, idxRadar) {
+  const nowMs = Date.now();
+  // Solo enriquecer llegadas dentro de una ventana razonable (-25 min a +4 h del ETA SIGA)
+  if (reg.hora_ts) {
+    const diffH = (new Date(reg.hora_ts).getTime() - nowMs) / 3600000;
+    if (diffH < -0.5 || diffH > 4.5) return null;
+  }
+
+  const kMat = limpiarClave(reg.matricula);
+  const kVu = limpiarClave(reg.vuelo);
+  const ac = (kMat && idxRadar.byReg[kMat]) || (kVu && idxRadar.byNum[kVu]) || null;
+  if (!ac) return null;
+
+  const dist = distanciaNm(ac.lat, ac.lon, LIM_LAT, LIM_LON);
+  const gs = typeof ac.gs === 'number' ? ac.gs : 0;
+  const alt = ac.alt_baro === 'ground' ? 0 : (typeof ac.alt_baro === 'number' ? ac.alt_baro : 9999);
+
+  if (ac.alt_baro === 'ground' || (dist <= 2.5 && alt < 1500 && gs < 70)) {
+    return {
+      radar_eta: horaLimaDesdeMs(nowMs),
+      radar_estado: 'En pista / Rodaje',
+      radar_updated_at: new Date(nowMs).toISOString()
+    };
+  }
+
+  if (gs < 65) return null;
+
+  // Velocidad efectiva ajustada por descenso + 4 min de final/rodaje
+  const velEff = dist < 40 ? Math.max(140, Math.min(gs, 210)) : Math.max(220, Math.min(gs, 480));
+  const minRest = Math.max(1, Math.round((dist / velEff) * 60 + 3));
+  const etaMs = nowMs + minRest * 60000;
+  const etaStr = horaLimaDesdeMs(etaMs);
+  const distRnd = Math.round(dist);
+  const est = minRest <= 15
+    ? ('Aprox. ~' + minRest + ' min (' + distRnd + ' NM)')
+    : ('En ruta ~' + minRest + ' min (' + distRnd + ' NM)');
+
+  return {
+    radar_eta: etaStr,
+    radar_estado: est,
+    radar_updated_at: new Date(nowMs).toISOString()
+  };
+}
+
 async function actualizarEstadoConfig(patch) {
   const payload = Object.assign({ id: 'LIM', updated_at: new Date().toISOString() }, patch);
   await sb.from('siga_config').upsert(payload, { onConflict: 'id' });
@@ -68,10 +184,9 @@ async function esperarTablaVuelos(page) {
         throw new Error('Link SIGA expirado o rechazado por servidor: ' + preview);
       }
       if (intento === 1) {
-        console.log('Reintentando carga de pizarra...');
         await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
       } else {
-        throw new Error('Timeout esperando vuelos en SIGA. Texto en pantalla: ' + (preview || '(pantalla en blanco)'));
+        throw new Error('Timeout esperando vuelos en SIGA. Texto: ' + (preview || '(pantalla en blanco)'));
       }
     }
   }
@@ -133,21 +248,6 @@ async function leerSnapshotTabla(page) {
       headers = bestH;
     }
 
-    if (!rows.length) {
-      const ariaHeaders = Array.from(document.querySelectorAll('[role="columnheader"]'))
-        .map(function (el) { return clean(el.innerText).toUpperCase(); });
-      const ariaRows = Array.from(document.querySelectorAll('[role="row"]'))
-        .map(function (r) {
-          return Array.from(r.querySelectorAll('[role="cell"], [role="gridcell"]'))
-            .map(function (c) { return clean(c.innerText); });
-        })
-        .filter(function (r) { return r.length >= 4; });
-      if (ariaRows.length) {
-        headers = ariaHeaders;
-        rows = ariaRows;
-      }
-    }
-
     return { totalItemsReportado: totalItemsReportado, headers: headers, rows: rows };
   });
 }
@@ -167,11 +267,8 @@ async function extraerTodasLasFilasConScroll(page) {
     }
   }
 
-  // Lectura inicial arriba
   agregar(await leerSnapshotTabla(page));
 
-  // Hacer scroll progresivo tanto en contenedores internos con scroll como en window
-  // (resuelve tablas con Virtual Scroll donde solo existen ~25 filas en el DOM a la vez)
   let sinNuevas = 0;
   for (let paso = 0; paso < 45; paso++) {
     const antes = rowMap.size;
@@ -196,11 +293,8 @@ async function extraerTodasLasFilasConScroll(page) {
     await page.waitForTimeout(350);
     agregar(await leerSnapshotTabla(page));
 
-    if (rowMap.size === antes) {
-      sinNuevas++;
-    } else {
-      sinNuevas = 0;
-    }
+    if (rowMap.size === antes) sinNuevas++;
+    else sinNuevas = 0;
 
     if (!scrolled && sinNuevas >= 2) break;
     if (totalItemsReportado && rowMap.size >= totalItemsReportado) break;
@@ -215,18 +309,18 @@ async function extraerTodasLasFilasConScroll(page) {
 }
 
 async function main() {
-  console.log('Iniciando sincronizacion SIGA v4 (con scroll completo)...');
+  console.log('Iniciando sincronizacion SIGA v5 (scroll completo + Radar ADS-B gratuito)...');
   const resCfg = await sb.from('siga_config').select('*').eq('id', 'LIM').maybeSingle();
   if (resCfg.error) throw resCfg.error;
   const cfg = resCfg.data;
 
-  if (!cfg || !cfg.url_siga || !cfg.url_siga.trim().startsWith('http')) {
+  if (!cfg || !cfg.url_siga || !/^https?:\/\//i.test(cfg.url_siga.trim())) {
     console.log('No hay link SIGA configurado en siga_config.');
     await actualizarEstadoConfig({ estado: 'SIN_LINK', ultimo_error: 'Pega un link vigente en CCO.' });
     return;
   }
 
-  const urlSiga = cfg.url_siga.trim();
+  const urlSiga = cfg.url_siga.trim().replace(/^https?:/i, function (m) { return m.toLowerCase(); });
   const expDate = decodificarJwtExp(urlSiga);
   if (expDate && expDate.getTime() < Date.now()) {
     console.log('Link SIGA vencido desde ' + expDate.toISOString());
@@ -237,6 +331,9 @@ async function main() {
     });
     return;
   }
+
+  // Consultar radar ADS-B gratuito en paralelo mientras se prepara el navegador
+  const radarPromise = consultarRadarAbiertoLima();
 
   const browser = await chromium.launch({ headless: true });
   try {
@@ -253,12 +350,14 @@ async function main() {
     await page.waitForTimeout(2500);
 
     const extracted = await extraerTodasLasFilasConScroll(page);
+    const acRadar = await radarPromise;
+    const idxRadar = construirIndiceRadar(acRadar);
+
     const totalItemsReportado = extracted.totalItemsReportado;
     const headers = extracted.headers;
     const rows = extracted.rows;
 
-    console.log('SIGA reporta: ' + (totalItemsReportado || '?') + ' ITEMS | Filas unicas capturadas tras scroll: ' + rows.length);
-    console.log('Cabeceras (' + headers.length + '): ' + headers.join(' | '));
+    console.log('SIGA reporta: ' + (totalItemsReportado || '?') + ' ITEMS | Filas capturadas: ' + rows.length);
 
     if (!rows.length) {
       await actualizarEstadoConfig({
@@ -315,6 +414,7 @@ async function main() {
     const registrosMap = new Map();
     let arrCount = 0;
     let depCount = 0;
+    let radarHits = 0;
     function cleanVuelo(v) { return String(v || '').replace(/\s+/g, '').toUpperCase(); }
     function cleanPea(p) { return String(p || '').replace(/\s+/g, '').toUpperCase().replace(/^-$/, ''); }
     function cleanTxt(m) { return String(m || '').replace(/\s+/g, '').toUpperCase().replace(/^-$/, ''); }
@@ -334,7 +434,7 @@ async function main() {
           if (parsed) {
             const id = parsed.fecha + '_' + vuelo + '_ACOPLE';
             if (!registrosMap.has(id)) arrCount++;
-            registrosMap.set(id, {
+            const reg = {
               id: id,
               fecha: parsed.fecha,
               tipo: 'ACOPLE',
@@ -343,8 +443,19 @@ async function main() {
               pea: idxArrPea >= 0 ? cleanPea(cells[idxArrPea]) : '',
               hora_estimada: parsed.hora,
               hora_ts: parsed.horaTs,
-              matricula: matricula
-            });
+              matricula: matricula,
+              radar_eta: null,
+              radar_estado: null,
+              radar_updated_at: null
+            };
+            const rInfo = calcularEtaRadarParaLlegada(reg, idxRadar);
+            if (rInfo) {
+              reg.radar_eta = rInfo.radar_eta;
+              reg.radar_estado = rInfo.radar_estado;
+              reg.radar_updated_at = rInfo.radar_updated_at;
+              radarHits++;
+            }
+            registrosMap.set(id, reg);
           }
         }
       }
@@ -376,13 +487,27 @@ async function main() {
     }
 
     const registros = Array.from(registrosMap.values());
-    console.log('Eventos normalizados -> Acople: ' + arrCount + ' | Desacople: ' + depCount + ' | Total: ' + registros.length);
+    console.log('Eventos -> Acople: ' + arrCount + ' | Desacople: ' + depCount + ' | Con ETA Radar en vivo: ' + radarHits);
 
     if (registros.length > 0) {
       for (let i = 0; i < registros.length; i += 100) {
         const chunk = registros.slice(i, i + 100);
         const up = await sb.from('siga_vuelos').upsert(chunk, { onConflict: 'id' });
-        if (up.error) throw up.error;
+        if (up.error) {
+          // Respaldo si aun no se corrio siga_radar_setup.sql en Supabase
+          if (String(up.error.message || '').indexOf('radar_') >= 0) {
+            console.log('Aviso: faltan columnas radar_* en Supabase; guardando solo SIGA por ahora.');
+            const cleanChunk = chunk.map(function (x) {
+              const c = Object.assign({}, x);
+              delete c.radar_eta; delete c.radar_estado; delete c.radar_updated_at;
+              return c;
+            });
+            const up2 = await sb.from('siga_vuelos').upsert(cleanChunk, { onConflict: 'id' });
+            if (up2.error) throw up2.error;
+          } else {
+            throw up.error;
+          }
+        }
       }
 
       const cutoff = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
