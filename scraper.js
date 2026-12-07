@@ -9,7 +9,15 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
   process.exit(1);
 }
 
-const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
+const SUPABASE_URL_2 = (process.env.SUPABASE_URL_2 || '').trim();
+const SUPABASE_KEY_2 = (process.env.SUPABASE_SERVICE_ROLE_KEY_2 || '').trim();
+
+const clientes = [createClient(SUPABASE_URL, SUPABASE_KEY)];
+if (SUPABASE_URL_2 && SUPABASE_KEY_2) {
+  clientes.push(createClient(SUPABASE_URL_2, SUPABASE_KEY_2));
+  console.log('Modo Dual activo: sincronizando hacia 2 proyectos Supabase.');
+}
+const sb = clientes[0];
 
 // Coordenadas del Aeropuerto Internacional Jorge Chavez (LIM)
 const LIM_LAT = -12.0219;
@@ -164,7 +172,13 @@ function calcularEtaRadarParaLlegada(reg, idxRadar) {
 
 async function actualizarEstadoConfig(patch) {
   const payload = Object.assign({ id: 'LIM', updated_at: new Date().toISOString() }, patch);
-  await sb.from('siga_config').upsert(payload, { onConflict: 'id' });
+  for (let i = 0; i < clientes.length; i++) {
+    try {
+      await clientes[i].from('siga_config').upsert(payload, { onConflict: 'id' });
+    } catch (e) {
+      console.log('Aviso siga_config proyecto #' + (i + 1) + ': ' + (e && e.message ? e.message : e));
+    }
+  }
 }
 
 async function esperarTablaVuelos(page) {
@@ -310,9 +324,15 @@ async function extraerTodasLasFilasConScroll(page) {
 
 async function main() {
   console.log('Iniciando sincronizacion SIGA v5 (scroll completo + Radar ADS-B gratuito)...');
-  const resCfg = await sb.from('siga_config').select('*').eq('id', 'LIM').maybeSingle();
-  if (resCfg.error) throw resCfg.error;
-  const cfg = resCfg.data;
+  let cfg = null;
+  for (let i = 0; i < clientes.length; i++) {
+    const r = await clientes[i].from('siga_config').select('*').eq('id', 'LIM').maybeSingle();
+    if (!r.error && r.data && r.data.url_siga && /^https?:\/\//i.test(r.data.url_siga.trim())) {
+      if (!cfg || new Date(r.data.updated_at || 0) > new Date(cfg.updated_at || 0)) {
+        cfg = r.data;
+      }
+    }
+  }
 
   if (!cfg || !cfg.url_siga || !/^https?:\/\//i.test(cfg.url_siga.trim())) {
     console.log('No hay link SIGA configurado en siga_config.');
@@ -490,28 +510,43 @@ async function main() {
     console.log('Eventos -> Acople: ' + arrCount + ' | Desacople: ' + depCount + ' | Con ETA Radar en vivo: ' + radarHits);
 
     if (registros.length > 0) {
-      for (let i = 0; i < registros.length; i += 100) {
-        const chunk = registros.slice(i, i + 100);
-        const up = await sb.from('siga_vuelos').upsert(chunk, { onConflict: 'id' });
-        if (up.error) {
-          // Respaldo si aun no se corrio siga_radar_setup.sql en Supabase
-          if (String(up.error.message || '').indexOf('radar_') >= 0) {
-            console.log('Aviso: faltan columnas radar_* en Supabase; guardando solo SIGA por ahora.');
-            const cleanChunk = chunk.map(function (x) {
-              const c = Object.assign({}, x);
-              delete c.radar_eta; delete c.radar_estado; delete c.radar_updated_at;
-              return c;
-            });
-            const up2 = await sb.from('siga_vuelos').upsert(cleanChunk, { onConflict: 'id' });
-            if (up2.error) throw up2.error;
-          } else {
-            throw up.error;
+      const cutoff = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
+      for (let cIdx = 0; cIdx < clientes.length; cIdx++) {
+        const client = clientes[cIdx];
+        try {
+          for (let i = 0; i < registros.length; i += 100) {
+            const chunk = registros.slice(i, i + 100);
+            const up = await client.from('siga_vuelos').upsert(chunk, { onConflict: 'id' });
+            if (up.error) {
+              if (String(up.error.message || '').indexOf('radar_') >= 0) {
+                console.log('Proyecto #' + (cIdx + 1) + ': ajustando columnas radar_...');
+                const cleanChunk = chunk.map(function (x) {
+                  const c = Object.assign({}, x);
+                  delete c.radar_updated_at;
+                  return c;
+                });
+                const up2 = await client.from('siga_vuelos').upsert(cleanChunk, { onConflict: 'id' });
+                if (up2.error) {
+                  const cleanChunk2 = chunk.map(function (x) {
+                    const c = Object.assign({}, x);
+                    delete c.radar_eta; delete c.radar_estado; delete c.radar_updated_at;
+                    return c;
+                  });
+                  const up3 = await client.from('siga_vuelos').upsert(cleanChunk2, { onConflict: 'id' });
+                  if (up3.error) throw up3.error;
+                }
+              } else {
+                throw up.error;
+              }
+            }
           }
+          await client.from('siga_vuelos').delete().lt('hora_ts', cutoff);
+          console.log('Proyecto #' + (cIdx + 1) + ' actualizado OK.');
+        } catch (errCli) {
+          console.error('Error guardando en proyecto #' + (cIdx + 1) + ':', errCli && errCli.message ? errCli.message : errCli);
+          if (cIdx === 0) throw errCli;
         }
       }
-
-      const cutoff = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
-      await sb.from('siga_vuelos').delete().lt('hora_ts', cutoff);
     }
 
     await actualizarEstadoConfig({
