@@ -1,6 +1,16 @@
 const { chromium } = require('playwright');
 const { createClient } = require('@supabase/supabase-js');
 
+// Watchdog global (150s): evita que un ciclo colgado paralice el bot en GitHub Actions
+const GLOBAL_TIMEOUT_MS = 150000;
+let activeBrowser = null;
+const watchdog = setTimeout(async function () {
+  console.error('Watchdog: ciclo excedio 150s, cerrando navegador para reintentar en el siguiente ciclo.');
+  try { if (activeBrowser) await activeBrowser.close(); } catch (e) {}
+  process.exit(1);
+}, GLOBAL_TIMEOUT_MS);
+watchdog.unref();
+
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
 const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
@@ -12,12 +22,17 @@ if (!SUPABASE_URL || !SUPABASE_KEY) {
 const SUPABASE_URL_2 = (process.env.SUPABASE_URL_2 || '').trim();
 const SUPABASE_KEY_2 = (process.env.SUPABASE_SERVICE_ROLE_KEY_2 || '').trim();
 
-const clientes = [createClient(SUPABASE_URL, SUPABASE_KEY)];
+const clientes = [{ idx: 1, url: SUPABASE_URL, sb: createClient(SUPABASE_URL, SUPABASE_KEY) }];
 if (SUPABASE_URL_2 && SUPABASE_KEY_2) {
-  clientes.push(createClient(SUPABASE_URL_2, SUPABASE_KEY_2));
-  console.log('Modo Dual activo: sincronizando hacia 2 proyectos Supabase.');
+  if (/^https?:\/\//i.test(SUPABASE_URL_2)) {
+    clientes.push({ idx: 2, url: SUPABASE_URL_2, sb: createClient(SUPABASE_URL_2, SUPABASE_KEY_2) });
+    console.log('Modo Dual activo: sincronizando hacia 2 proyectos Supabase.');
+  } else {
+    console.error('Aviso: SUPABASE_URL_2 no es una URL valida (debe empezar con https://). Se omitira proyecto #2.');
+  }
+} else {
+  console.log('Aviso: SUPABASE_URL_2 o SUPABASE_SERVICE_ROLE_KEY_2 no configurados en el workflow. Solo se sincronizara proyecto #1.');
 }
-const sb = clientes[0];
 
 // Coordenadas del Aeropuerto Internacional Jorge Chavez (LIM)
 const LIM_LAT = -12.0219;
@@ -66,7 +81,7 @@ function horaLimaDesdeMs(ms) {
 }
 
 function distanciaNm(lat1, lon1, lat2, lon2) {
-  const R = 3440.065; // Radio terrestre en millas nauticas
+  const R = 3440.065;
   const dLat = (lat2 - lat1) * Math.PI / 180;
   const dLon = (lon2 - lon1) * Math.PI / 180;
   const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
@@ -87,16 +102,16 @@ async function consultarRadarAbiertoLima() {
   for (let i = 0; i < urls.length; i++) {
     try {
       const ctrl = new AbortController();
-      const t = setTimeout(function () { ctrl.abort(); }, 12000);
+      const t = setTimeout(function () { ctrl.abort(); }, 9000);
       const res = await fetch(urls[i], {
         signal: ctrl.signal,
-        headers: { 'User-Agent': 'SAASA-PBB-Sync/5.0' }
+        headers: { 'User-Agent': 'SAASA-PBB-Sync/5.2' }
       });
       clearTimeout(t);
       if (!res.ok) continue;
       const data = await res.json();
       const list = Array.isArray(data && data.ac) ? data.ac : [];
-      console.log('Radar ADS-B (' + (i === 0 ? 'airplanes.live' : 'adsb.lol') + '): ' + list.length + ' aeronaves en radio 250 NM de LIM.');
+      console.log('Radar ADS-B (' + (i === 0 ? 'airplanes.live' : 'adsb.lol') + '): ' + list.length + ' aeronaves.');
       return list;
     } catch (e) {
       console.log('Aviso radar fuente ' + (i + 1) + ': ' + (e && e.message ? e.message : e));
@@ -116,7 +131,6 @@ function construirIndiceRadar(acList) {
     const fl = limpiarClave(a.flight);
     if (fl) {
       byNum[fl] = a;
-      // Extraer digitos de vuelo (ej. LPE2357 -> 2357) para cruzar con LA2357
       const m = fl.match(/(\d{3,4})$/);
       if (m && (fl.indexOf('LPE') === 0 || fl.indexOf('LAN') === 0 || fl.indexOf('TAM') === 0 || fl.indexOf('LNE') === 0 || fl.indexOf('LCO') === 0 || fl.indexOf('LA') === 0)) {
         byNum['LA' + m[1]] = a;
@@ -128,7 +142,6 @@ function construirIndiceRadar(acList) {
 
 function calcularEtaRadarParaLlegada(reg, idxRadar) {
   const nowMs = Date.now();
-  // Solo enriquecer llegadas dentro de una ventana razonable (-25 min a +4 h del ETA SIGA)
   if (reg.hora_ts) {
     const diffH = (new Date(reg.hora_ts).getTime() - nowMs) / 3600000;
     if (diffH < -0.5 || diffH > 4.5) return null;
@@ -146,14 +159,12 @@ function calcularEtaRadarParaLlegada(reg, idxRadar) {
   if (ac.alt_baro === 'ground' || (dist <= 2.5 && alt < 1500 && gs < 70)) {
     return {
       radar_eta: horaLimaDesdeMs(nowMs),
-      radar_estado: 'En pista / Rodaje',
-      radar_updated_at: new Date(nowMs).toISOString()
+      radar_estado: 'En pista / Rodaje'
     };
   }
 
   if (gs < 65) return null;
 
-  // Velocidad efectiva ajustada por descenso + 4 min de final/rodaje
   const velEff = dist < 40 ? Math.max(140, Math.min(gs, 210)) : Math.max(220, Math.min(gs, 480));
   const minRest = Math.max(1, Math.round((dist / velEff) * 60 + 3));
   const etaMs = nowMs + minRest * 60000;
@@ -165,18 +176,19 @@ function calcularEtaRadarParaLlegada(reg, idxRadar) {
 
   return {
     radar_eta: etaStr,
-    radar_estado: est,
-    radar_updated_at: new Date(nowMs).toISOString()
+    radar_estado: est
   };
 }
 
-async function actualizarEstadoConfig(patch) {
+async function actualizarEstadoConfig(patch, targetClientes) {
+  const list = targetClientes || clientes;
   const payload = Object.assign({ id: 'LIM', updated_at: new Date().toISOString() }, patch);
-  for (let i = 0; i < clientes.length; i++) {
+  for (let i = 0; i < list.length; i++) {
     try {
-      await clientes[i].from('siga_config').upsert(payload, { onConflict: 'id' });
+      const r = await list[i].sb.from('siga_config').upsert(payload, { onConflict: 'id' });
+      if (r.error) console.log('Aviso siga_config proyecto #' + list[i].idx + ': ' + r.error.message);
     } catch (e) {
-      console.log('Aviso siga_config proyecto #' + (i + 1) + ': ' + (e && e.message ? e.message : e));
+      console.log('Aviso siga_config proyecto #' + list[i].idx + ': ' + (e && e.message ? e.message : e));
     }
   }
 }
@@ -187,18 +199,18 @@ async function esperarTablaVuelos(page) {
       await page.waitForFunction(function () {
         const txt = document.body ? document.body.innerText : '';
         return /\b[A-Z0-9]{2}\d{3,4}\b/.test(txt);
-      }, null, { timeout: 45000 });
+      }, null, { timeout: 35000 });
       return true;
     } catch (e) {
       const preview = await page.evaluate(function () {
-        return (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 280);
+        return (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').trim().slice(0, 260);
       }).catch(function () { return ''; });
       console.log('Intento ' + intento + ' sin vuelos aun. Texto visible: ' + preview);
       if (/expir|vencid|inval|unauthor|acceso|token/i.test(preview)) {
         throw new Error('Link SIGA expirado o rechazado por servidor: ' + preview);
       }
       if (intento === 1) {
-        await page.reload({ waitUntil: 'domcontentloaded', timeout: 45000 });
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 35000 });
       } else {
         throw new Error('Timeout esperando vuelos en SIGA. Texto: ' + (preview || '(pantalla en blanco)'));
       }
@@ -272,6 +284,7 @@ async function extraerTodasLasFilasConScroll(page) {
   let totalItemsReportado = null;
 
   function agregar(snap) {
+    if (!snap) return;
     if (snap.totalItemsReportado) totalItemsReportado = snap.totalItemsReportado;
     if (snap.headers && snap.headers.length > headers.length) headers = snap.headers;
     for (let i = 0; i < snap.rows.length; i++) {
@@ -281,38 +294,43 @@ async function extraerTodasLasFilasConScroll(page) {
     }
   }
 
-  agregar(await leerSnapshotTabla(page));
+  try { agregar(await leerSnapshotTabla(page)); } catch (e) {}
 
   let sinNuevas = 0;
-  for (let paso = 0; paso < 45; paso++) {
+  for (let paso = 0; paso < 40; paso++) {
     const antes = rowMap.size;
-    const scrolled = await page.evaluate(function () {
-      let movio = false;
-      const all = Array.from(document.querySelectorAll('div, section, main, tbody, cdk-virtual-scroll-viewport'));
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i];
-        if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 120) {
-          const prev = el.scrollTop;
-          const step = Math.max(300, Math.floor(el.clientHeight * 0.75));
-          el.scrollTop = Math.min(el.scrollHeight, prev + step);
-          if (el.scrollTop > prev + 2) movio = true;
+    let scrolled = false;
+    try {
+      scrolled = await page.evaluate(function () {
+        let movio = false;
+        const all = Array.from(document.querySelectorAll('div, section, main, tbody, cdk-virtual-scroll-viewport'));
+        for (let i = 0; i < all.length; i++) {
+          const el = all[i];
+          if (el.scrollHeight > el.clientHeight + 80 && el.clientHeight > 120) {
+            const prev = el.scrollTop;
+            const step = Math.max(300, Math.floor(el.clientHeight * 0.75));
+            el.scrollTop = Math.min(el.scrollHeight, prev + step);
+            if (el.scrollTop > prev + 2) movio = true;
+          }
         }
-      }
-      const prevWin = window.scrollY;
-      window.scrollBy(0, 600);
-      if (window.scrollY > prevWin + 2) movio = true;
-      return movio;
-    });
+        const prevWin = window.scrollY;
+        window.scrollBy(0, 600);
+        if (window.scrollY > prevWin + 2) movio = true;
+        return movio;
+      });
+    } catch (e) {
+      break;
+    }
 
-    await page.waitForTimeout(350);
-    agregar(await leerSnapshotTabla(page));
+    await page.waitForTimeout(300);
+    try { agregar(await leerSnapshotTabla(page)); } catch (e) { break; }
 
     if (rowMap.size === antes) sinNuevas++;
     else sinNuevas = 0;
 
     if (!scrolled && sinNuevas >= 2) break;
     if (totalItemsReportado && rowMap.size >= totalItemsReportado) break;
-    if (sinNuevas >= 5) break;
+    if (sinNuevas >= 4) break;
   }
 
   return {
@@ -322,15 +340,44 @@ async function extraerTodasLasFilasConScroll(page) {
   };
 }
 
+async function guardarEnProyecto(cliObj, registros, cutoff, metaConfig) {
+  const client = cliObj.sb;
+  for (let i = 0; i < registros.length; i += 100) {
+    const chunk = registros.slice(i, i + 100);
+    const up = await client.from('siga_vuelos').upsert(chunk, { onConflict: 'id' });
+    if (up.error) {
+      if (String(up.error.message || '').indexOf('radar_') >= 0) {
+        const cleanChunk = chunk.map(function (x) {
+          const c = Object.assign({}, x);
+          delete c.radar_eta;
+          delete c.radar_estado;
+          return c;
+        });
+        const up2 = await client.from('siga_vuelos').upsert(cleanChunk, { onConflict: 'id' });
+        if (up2.error) throw up2.error;
+      } else {
+        throw up.error;
+      }
+    }
+  }
+  await client.from('siga_vuelos').delete().lt('hora_ts', cutoff);
+  await actualizarEstadoConfig(metaConfig, [cliObj]);
+  console.log('Proyecto #' + cliObj.idx + ' actualizado OK (' + registros.length + ' vuelos).');
+}
+
 async function main() {
-  console.log('Iniciando sincronizacion SIGA v5 (scroll completo + Radar ADS-B gratuito)...');
+  console.log('Iniciando sincronizacion SIGA v5.2 (anti-bloqueo + Dual Supabase)...');
   let cfg = null;
   for (let i = 0; i < clientes.length; i++) {
-    const r = await clientes[i].from('siga_config').select('*').eq('id', 'LIM').maybeSingle();
-    if (!r.error && r.data && r.data.url_siga && /^https?:\/\//i.test(r.data.url_siga.trim())) {
-      if (!cfg || new Date(r.data.updated_at || 0) > new Date(cfg.updated_at || 0)) {
-        cfg = r.data;
+    try {
+      const r = await clientes[i].sb.from('siga_config').select('*').eq('id', 'LIM').maybeSingle();
+      if (!r.error && r.data && r.data.url_siga && /^https?:\/\//i.test(r.data.url_siga.trim())) {
+        if (!cfg || new Date(r.data.updated_at || 0) > new Date(cfg.updated_at || 0)) {
+          cfg = r.data;
+        }
       }
+    } catch (e) {
+      console.log('Aviso leyendo siga_config proyecto #' + clientes[i].idx + ': ' + (e && e.message ? e.message : e));
     }
   }
 
@@ -352,10 +399,22 @@ async function main() {
     return;
   }
 
-  // Consultar radar ADS-B gratuito en paralelo mientras se prepara el navegador
-  const radarPromise = consultarRadarAbiertoLima();
+  // Consultar radar ADS-B en paralelo con manejo seguro de errores
+  const radarPromise = consultarRadarAbiertoLima().catch(function () { return []; });
 
-  const browser = await chromium.launch({ headless: true });
+  const browser = await chromium.launch({
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--disable-extensions',
+      '--no-zygote'
+    ]
+  });
+  activeBrowser = browser;
+
   try {
     const context = await browser.newContext({
       viewport: { width: 2560, height: 1440 },
@@ -364,10 +423,20 @@ async function main() {
     });
     const page = await context.newPage();
 
-    console.log('Abriendo pizarra...');
-    await page.goto(urlSiga, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    // Bloquear imagenes, fuentes y multimedia para acelerar carga y evitar congelamientos
+    await page.route('**/*', function (route) {
+      const rt = route.request().resourceType();
+      if (rt === 'image' || rt === 'media' || rt === 'font') {
+        route.abort();
+      } else {
+        route.continue();
+      }
+    });
+
+    console.log('Abriendo pizarra SIGA...');
+    await page.goto(urlSiga, { waitUntil: 'domcontentloaded', timeout: 45000 });
     await esperarTablaVuelos(page);
-    await page.waitForTimeout(2500);
+    await page.waitForTimeout(2000);
 
     const extracted = await extraerTodasLasFilasConScroll(page);
     const acRadar = await radarPromise;
@@ -454,6 +523,7 @@ async function main() {
           if (parsed) {
             const id = parsed.fecha + '_' + vuelo + '_ACOPLE';
             if (!registrosMap.has(id)) arrCount++;
+            // Claves 100% uniformes para ACOPLE y DESACOPLE (evita error PostgREST PGRST102)
             const reg = {
               id: id,
               fecha: parsed.fecha,
@@ -465,14 +535,12 @@ async function main() {
               hora_ts: parsed.horaTs,
               matricula: matricula,
               radar_eta: null,
-              radar_estado: null,
-              radar_updated_at: null
+              radar_estado: null
             };
             const rInfo = calcularEtaRadarParaLlegada(reg, idxRadar);
             if (rInfo) {
               reg.radar_eta = rInfo.radar_eta;
               reg.radar_estado = rInfo.radar_estado;
-              reg.radar_updated_at = rInfo.radar_updated_at;
               radarHits++;
             }
             registrosMap.set(id, reg);
@@ -499,7 +567,9 @@ async function main() {
               pea: idxDepPea >= 0 ? cleanPea(cells[idxDepPea]) : '',
               hora_estimada: parsed.hora,
               hora_ts: parsed.horaTs,
-              matricula: matricula
+              matricula: matricula,
+              radar_eta: null,
+              radar_estado: null
             });
           }
         }
@@ -507,69 +577,55 @@ async function main() {
     }
 
     const registros = Array.from(registrosMap.values());
-    console.log('Eventos -> Acople: ' + arrCount + ' | Desacople: ' + depCount + ' | Con ETA Radar en vivo: ' + radarHits);
+    console.log('Eventos -> Acople: ' + arrCount + ' | Desacople: ' + depCount + ' | Con ETA Radar: ' + radarHits);
 
     if (registros.length > 0) {
       const cutoff = new Date(Date.now() - 36 * 3600 * 1000).toISOString();
+      const metaOk = {
+        url_siga: urlSiga,
+        estado: 'ACTIVO',
+        token_exp: expDate ? expDate.toISOString() : null,
+        ultima_sync: new Date().toISOString(),
+        total_vuelos: registros.length,
+        ultimo_error: null
+      };
       for (let cIdx = 0; cIdx < clientes.length; cIdx++) {
-        const client = clientes[cIdx];
         try {
-          for (let i = 0; i < registros.length; i += 100) {
-            const chunk = registros.slice(i, i + 100);
-            const up = await client.from('siga_vuelos').upsert(chunk, { onConflict: 'id' });
-            if (up.error) {
-              if (String(up.error.message || '').indexOf('radar_') >= 0) {
-                console.log('Proyecto #' + (cIdx + 1) + ': ajustando columnas radar_...');
-                const cleanChunk = chunk.map(function (x) {
-                  const c = Object.assign({}, x);
-                  delete c.radar_updated_at;
-                  return c;
-                });
-                const up2 = await client.from('siga_vuelos').upsert(cleanChunk, { onConflict: 'id' });
-                if (up2.error) {
-                  const cleanChunk2 = chunk.map(function (x) {
-                    const c = Object.assign({}, x);
-                    delete c.radar_eta; delete c.radar_estado; delete c.radar_updated_at;
-                    return c;
-                  });
-                  const up3 = await client.from('siga_vuelos').upsert(cleanChunk2, { onConflict: 'id' });
-                  if (up3.error) throw up3.error;
-                }
-              } else {
-                throw up.error;
-              }
-            }
-          }
-          await client.from('siga_vuelos').delete().lt('hora_ts', cutoff);
-          console.log('Proyecto #' + (cIdx + 1) + ' actualizado OK.');
+          await guardarEnProyecto(clientes[cIdx], registros, cutoff, metaOk);
         } catch (errCli) {
-          console.error('Error guardando en proyecto #' + (cIdx + 1) + ':', errCli && errCli.message ? errCli.message : errCli);
+          const msg = errCli && errCli.message ? errCli.message : String(errCli);
+          console.error('Error guardando en proyecto #' + clientes[cIdx].idx + ': ' + msg);
+          await actualizarEstadoConfig({ estado: 'ERROR', ultimo_error: msg.slice(0, 280) }, [clientes[cIdx]]);
           if (cIdx === 0) throw errCli;
         }
       }
+    } else {
+      await actualizarEstadoConfig({
+        estado: 'ERROR',
+        ultimo_error: 'Se leyeron filas pero 0 vuelos normalizados.'
+      });
     }
-
-    await actualizarEstadoConfig({
-      estado: registros.length > 0 ? 'ACTIVO' : 'ERROR',
-      token_exp: expDate ? expDate.toISOString() : null,
-      ultima_sync: new Date().toISOString(),
-      total_vuelos: registros.length,
-      ultimo_error: registros.length > 0 ? null : 'Se leyeron filas pero 0 vuelos normalizados.'
-    });
 
     console.log('Sincronizacion completada.');
   } finally {
-    await browser.close();
+    try { await browser.close(); } catch (e) {}
+    activeBrowser = null;
   }
 }
 
-main().catch(async function (err) {
-  console.error('Error en sincronizacion:', err);
-  try {
-    await actualizarEstadoConfig({
-      estado: 'ERROR',
-      ultimo_error: String(err && err.message ? err.message : err).slice(0, 300)
-    });
-  } catch (e) {}
-  process.exit(1);
-});
+main()
+  .then(function () {
+    clearTimeout(watchdog);
+    process.exit(0);
+  })
+  .catch(async function (err) {
+    clearTimeout(watchdog);
+    console.error('Error en sincronizacion:', err && err.message ? err.message : err);
+    try {
+      await actualizarEstadoConfig({
+        estado: 'ERROR',
+        ultimo_error: String(err && err.message ? err.message : err).slice(0, 300)
+      });
+    } catch (e) {}
+    process.exit(1);
+  });
