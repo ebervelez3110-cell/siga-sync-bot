@@ -1,15 +1,22 @@
 const { chromium } = require('playwright');
 const { createClient } = require('@supabase/supabase-js');
 
-// Watchdog global (150s): evita que un ciclo colgado paralice el bot en GitHub Actions
-const GLOBAL_TIMEOUT_MS = 150000;
+// Control por ciclo + soporte multi-ciclo cada 4 min (v5.3 Resiliente Dual Supabase)
+const CYCLE_TIMEOUT_MS = 120000;
 let activeBrowser = null;
-const watchdog = setTimeout(async function () {
-  console.error('Watchdog: ciclo excedio 150s, cerrando navegador para reintentar en el siguiente ciclo.');
-  try { if (activeBrowser) await activeBrowser.close(); } catch (e) {}
-  process.exit(1);
-}, GLOBAL_TIMEOUT_MS);
-watchdog.unref();
+
+function parseArgInt(flag, defVal) {
+  const prefix = flag + '=';
+  for (let i = 2; i < process.argv.length; i++) {
+    if (process.argv[i].indexOf(prefix) === 0) {
+      const n = parseInt(process.argv[i].slice(prefix.length), 10);
+      if (!isNaN(n) && n > 0) return n;
+    }
+  }
+  return defVal;
+}
+const MAX_CYCLES = parseArgInt('--cycles', parseInt(process.env.SYNC_CYCLES || '1', 10) || 1);
+const INTERVAL_MIN = parseArgInt('--interval-min', parseInt(process.env.SYNC_INTERVAL_MIN || '4', 10) || 4);
 
 const SUPABASE_URL = (process.env.SUPABASE_URL || '').trim();
 const SUPABASE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
@@ -366,7 +373,7 @@ async function guardarEnProyecto(cliObj, registros, cutoff, metaConfig) {
 }
 
 async function main() {
-  console.log('Iniciando sincronizacion SIGA v5.2 (anti-bloqueo + Dual Supabase)...');
+  console.log('Iniciando ciclo SIGA v5.3 (Dual Supabase independiente + anti-paro por link vencido)...');
   let cfg = null;
   for (let i = 0; i < clientes.length; i++) {
     try {
@@ -594,9 +601,8 @@ async function main() {
           await guardarEnProyecto(clientes[cIdx], registros, cutoff, metaOk);
         } catch (errCli) {
           const msg = errCli && errCli.message ? errCli.message : String(errCli);
-          console.error('Error guardando en proyecto #' + clientes[cIdx].idx + ': ' + msg);
+          console.error('Aviso proyecto #' + clientes[cIdx].idx + ' (no detiene al otro): ' + msg);
           await actualizarEstadoConfig({ estado: 'ERROR', ultimo_error: msg.slice(0, 280) }, [clientes[cIdx]]);
-          if (cIdx === 0) throw errCli;
         }
       }
     } else {
@@ -613,19 +619,50 @@ async function main() {
   }
 }
 
-main()
-  .then(function () {
-    clearTimeout(watchdog);
-    process.exit(0);
-  })
-  .catch(async function (err) {
-    clearTimeout(watchdog);
-    console.error('Error en sincronizacion:', err && err.message ? err.message : err);
+async function ejecutarCicloSeguro(cicloNum) {
+  let timer = null;
+  try {
+    await Promise.race([
+      main(),
+      new Promise(function (_, reject) {
+        timer = setTimeout(function () {
+          reject(new Error('Timeout de ciclo (' + (CYCLE_TIMEOUT_MS / 1000) + 's)'));
+        }, CYCLE_TIMEOUT_MS);
+      })
+    ]);
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    const esVencido = /expir|vencid|inval|unauthor|token|rechazad/i.test(msg);
+    console.error('[Ciclo ' + cicloNum + '] ' + (esVencido ? 'Enlace SIGA vencido/rechazado (bot sigue activo): ' : 'Error recuperable (bot sigue activo): ') + msg);
     try {
       await actualizarEstadoConfig({
-        estado: 'ERROR',
-        ultimo_error: String(err && err.message ? err.message : err).slice(0, 300)
+        estado: esVencido ? 'VENCIDO' : 'ERROR',
+        ultimo_error: msg.slice(0, 280)
       });
     } catch (e) {}
-    process.exit(1);
-  });
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (activeBrowser) {
+      try { await activeBrowser.close(); } catch (e) {}
+      activeBrowser = null;
+    }
+  }
+}
+
+async function runAll() {
+  console.log('Bot SIGA v5.3 iniciado -> ciclos=' + MAX_CYCLES + ', intervalo=' + INTERVAL_MIN + ' min, proyectos Supabase=' + clientes.length);
+  for (let c = 1; c <= MAX_CYCLES; c++) {
+    const t0 = Date.now();
+    await ejecutarCicloSeguro(c);
+    if (c < MAX_CYCLES) {
+      const elapsed = Date.now() - t0;
+      const waitMs = Math.max(15000, INTERVAL_MIN * 60 * 1000 - elapsed);
+      console.log('Esperando ' + Math.round(waitMs / 1000) + 's para ciclo ' + (c + 1) + '/' + MAX_CYCLES + '...');
+      await new Promise(function (r) { setTimeout(r, waitMs); });
+    }
+  }
+  console.log('Jornada de sincronizacion finalizada limpiamente (exit 0).');
+  process.exit(0);
+}
+
+runAll();
